@@ -1,6 +1,6 @@
 {
   "name": "discord-draft",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A band above the prompt and a pane where Claude drafts a Discord message and you press Send to post it to your channel's webhook, plus a read-only tool that reads the channel through a bot",
   "types": "./types/index.d.ts",
   "userConfig": {

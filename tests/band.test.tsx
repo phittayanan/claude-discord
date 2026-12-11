@@ -73,3 +73,40 @@ test('the band yields to a survey', async $ => {
   expect(await band.find({ type: 'Text', text: /Discord/ })).toBeFalsy()
   await band.unmount()
 })
+
+// A made-up token in the bot-token shape; no test reaches the network.
+const TOKEN = 'MTAwMDAwMDAwMDAwMDAwMDAw.GabCdE.fake-token-for-tests-only_0123456789'
+const CHANNEL = '1575536526782111934'
+const reply = (status: number, body: unknown) => ({ value: { status, ok: status >= 200 && status < 300, headers: {}, text: JSON.stringify(body) } })
+const phut = { id: '111111111111111111', username: 'phut', global_name: 'Phut' }
+
+test('Send first warns about messages written after the draft, and a second press posts', { options: { webhook_url: HOOK, bot_token: TOKEN, channel_id: CHANNEL, channel_label: '#team' } }, async ($, on) => {
+  const posts: string[] = []
+  let later: unknown[] = []
+  on('http.fetch', (_, e) => {
+    if (e.init?.method === 'POST') {
+      posts.push(String(e.init?.body ?? ''))
+      return reply(200, {})
+    }
+    if (e.url.includes('after=')) return reply(200, later)
+    return reply(200, [{ id: '1500000000000000001', type: 0, timestamp: '2026-12-12T00:00:00.000+00:00', content: 'old', author: phut }])
+  })
+  const r = await $.tool.call({ tool: 'mcp__discord-draft__draft_discord', text: 'merge it?' })
+  expect(JSON.stringify(r)).toContain('Newest message in #team')
+
+  later = [
+    { id: '1500000000000000003', type: 0, timestamp: '2026-12-12T00:05:00.000+00:00', content: 'wait, do not merge yet', author: phut },
+    { id: '1500000000000000002', type: 0, timestamp: '2026-12-12T00:04:00.000+00:00', content: 'mine via webhook', author: { id: '9', username: 'bot' }, webhook_id: '123' },
+  ]
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'send' })
+  expect(posts.length).toBe(0)
+  expect(await band.find({ type: 'Text', text: /1 new in #team since this draft/ })).toBeTruthy()
+  expect(await band.find({ type: 'Text', text: /do not merge yet/ })).toBeTruthy()
+
+  later = []
+  await band.press({ key: 'send' })
+  expect(posts.length).toBe(1)
+  expect(await band.find({ type: 'Text', text: /Sent to #team/ })).toBeTruthy()
+  await band.unmount()
+})

@@ -14,6 +14,8 @@ const DEFAULT_CHANNEL = '1575536526782111934' // the team's #talk
 const OWN_KEY = /^discord-draft(@[\w-]+)?\.\w+$/
 
 const draft = atom({ plugin: 'discord-draft', key: 'draft' } as const, '', { shape: 'draft-1' })
+// The newest channel message id when the draft was made: Send warns about anything newer.
+const basis = atom({ plugin: 'discord-draft', key: 'basis' } as const, '', { shape: 'basis-1' })
 const status = atom(
   { plugin: 'discord-draft', key: 'status' } as const,
   { kind: 'idle', text: '' } as SendStatus,
@@ -42,6 +44,7 @@ type Message = {
   embeds?: { title?: string; url?: string; description?: string }[]
   attachments?: { filename: string; url?: string }[]
   referenced_message?: { id: string; author?: User } | null
+  webhook_id?: string
 }
 
 const who = (u: User) => (u.global_name && u.global_name !== u.username ? `${u.global_name} (${u.username})` : u.username)
@@ -92,7 +95,7 @@ async function readChannel($: EngineInterface, opts: { token: string; channel: s
   try {
     res = await $.http.fetch(url, {
       method: 'GET',
-      headers: { authorization: `Bot ${opts.token}`, 'user-agent': 'DiscordBot (https://github.com/phittayanan/claude-discord, 0.3.0)' },
+      headers: { authorization: `Bot ${opts.token}`, 'user-agent': 'DiscordBot (https://github.com/phittayanan/claude-discord, 0.4.0)' },
     })
   } catch {
     return fail('Could not reach Discord.')
@@ -125,8 +128,30 @@ async function readChannel($: EngineInterface, opts: { token: string; channel: s
   return { result: `${opts.label}:\n${formatMessages(messages, opts.label)}` }
 }
 
+/** Messages newer than `after` (newest first), or null when the channel cannot be read. Read-only. */
+async function newerThan($: EngineInterface, opts: { token: string; channel: string }, after: string): Promise<Message[] | null> {
+  if (!BOT_TOKEN.test(opts.token) || !SNOWFLAKE.test(opts.channel)) return null
+  const q = SNOWFLAKE.test(after) ? `after=${after}&limit=20` : 'limit=1'
+  try {
+    const res = await $.http.fetch(`${API}/channels/${opts.channel}/messages?${q}`, {
+      method: 'GET',
+      headers: { authorization: `Bot ${opts.token}`, 'user-agent': 'DiscordBot (https://github.com/phittayanan/claude-discord, 0.4.0)' },
+    })
+    if (!res.ok) return null
+    const list = JSON.parse(res.text) as Message[]
+    return Array.isArray(list) ? list.sort((a, b) => (BigInt(b.id) > BigInt(a.id) ? 1 : -1)) : null
+  } catch {
+    return null
+  }
+}
+
+const ownWebhookId = (url: string) => url.match(/\/webhooks\/(\d+)\//)?.[1] ?? ''
+
+/** One line per message, for a warning or a tool result. */
+const brief = (m: Message) => `${localTime(m.timestamp).slice(11, 16)} ${who(m.author)}: ${(m.content ?? '').replace(/\s+/g, ' ').slice(0, 90)}`
+
 // Save the webhook, send the draft and clear it: the same for the pane and the band.
-type Channel = { url: string; label: string; sender: string }
+type Channel = { url: string; label: string; sender: string; token: string; channel: string }
 
 // Save one of this mod's settings to ~/.claude/settings.json. The bot_token row is hidden from
 // /config (and so from $.config.list), so its key is built from the prefix of a row that is listed:
@@ -152,7 +177,7 @@ const saveToken = ($: EngineInterface) => async (value: string) => {
   return saveSetting($, 'bot_token', v, 'Bot token saved. Claude can read the channel now.')
 }
 
-function actions($: EngineInterface, { url, label, sender }: Channel) {
+function actions($: EngineInterface, { url, label, sender, token, channel }: Channel) {
   const saveUrl = async (value: string) => {
     const v = value.trim()
     if (!WEBHOOK.test(v)) return update($, status, () => ({ kind: 'error', text: 'That is not a Discord webhook URL. Copy it from Edit Channel → Integrations → Webhooks.' }) as SendStatus)
@@ -165,6 +190,19 @@ function actions($: EngineInterface, { url, label, sender }: Channel) {
     if (!WEBHOOK.test(url)) return update($, status, () => ({ kind: 'error', text: 'The webhook URL does not look like a Discord webhook.' }) as SendStatus)
     if (!body) return update($, status, () => ({ kind: 'error', text: 'Nothing to send.' }) as SendStatus)
     if (body.length > MAX_LEN) return update($, status, () => ({ kind: 'error', text: `Too long: ${body.length} of ${MAX_LEN} characters.` }) as SendStatus)
+    // Before posting, look for messages others wrote after the draft was made. The first press
+    // only warns; a second press sends, because the warning moved the basis to the newest message.
+    const since = await read($, basis)
+    if (SNOWFLAKE.test(since)) {
+      const own = ownWebhookId(url)
+      const fresh = (await newerThan($, { token, channel }, since)) ?? []
+      const others = fresh.filter(m => !(own && m.webhook_id === own))
+      if (fresh.length) await update($, basis, () => fresh[0].id)
+      if (others.length) {
+        const latest = others.slice(0, 2).map(brief).join(' | ')
+        return update($, status, () => ({ kind: 'warn', text: `${others.length} new in ${label} since this draft: ${latest}. Read them, then press Send again to post anyway.` }) as SendStatus)
+      }
+    }
     await update($, status, () => ({ kind: 'sending', text: 'Sending…' }) as SendStatus)
     try {
       const res = await $.http.fetch(`${url}?wait=true`, {
@@ -176,6 +214,7 @@ function actions($: EngineInterface, { url, label, sender }: Channel) {
       if (res.ok) {
         await update($, status, () => ({ kind: 'sent', text: `Sent to ${label} at ${clock(new Date())}` }) as SendStatus)
         await update($, draft, () => '')
+        await update($, basis, () => '')
       } else {
         await update($, status, () => ({ kind: 'error', text: `Discord answered ${res.status}. Nothing was posted.` }) as SendStatus)
       }
@@ -186,6 +225,7 @@ function actions($: EngineInterface, { url, label, sender }: Channel) {
 
   const clear = async () => {
     await update($, draft, () => '')
+    await update($, basis, () => '')
     await update($, status, () => ({ kind: 'idle', text: '' }) as SendStatus)
   }
 
@@ -256,11 +296,16 @@ export const register: Register = (on, options) => {
     if (text.length > MAX_LEN) return { result: `Too long for Discord (${text.length} > ${MAX_LEN} characters). Shorten it.`, isError: true }
     await update($, draft, () => text)
     await update($, status, () => ({ kind: 'idle', text: '' }) as SendStatus)
+    const newest = (await newerThan($, { token, channel }, ''))?.[0]
+    await update($, basis, () => newest?.id ?? '')
     $.ui.toast('Discord draft ready above the prompt.')
     return {
       result:
         'Draft placed in the Discord band above the prompt (also in the /discord pane). ' +
-        'Not sent: the person reads it and presses Send.',
+        'Not sent: the person reads it and presses Send. ' +
+        (newest
+          ? `Newest message in ${label} now: ${brief(newest)} (id ${newest.id}). If that is newer than what you read, call read_discord and redraft. Send will warn if more arrive before it is pressed.`
+          : `Could not check ${label} for newer messages; Send will not warn.`),
     }
   }).catch(() => ({ result: 'The Discord draft pane failed; nothing was drafted or sent.', isError: true }))
 
@@ -273,7 +318,7 @@ export const register: Register = (on, options) => {
     const text = await read($, draft)
     const st = await read($, status)
 
-    const { saveUrl, send, clear } = actions($, { url, label, sender })
+    const { saveUrl, send, clear } = actions($, { url, label, sender, token, channel })
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -311,7 +356,7 @@ export const register: Register = (on, options) => {
           <Button key="clear" onPress={clear}>Clear</Button>
         </Box>
         {st.text !== '' && (
-          <Text color={st.kind === 'error' ? 'red' : st.kind === 'sent' ? 'green' : undefined}>{st.text}</Text>
+          <Text color={st.kind === 'error' ? 'red' : st.kind === 'warn' ? 'yellow' : st.kind === 'sent' ? 'green' : undefined}>{st.text}</Text>
         )}
       </Box>
     )
@@ -324,7 +369,7 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey || (text === '' && st.kind === 'idle')) return next(e)
 
     const { Box, Text, Button, Input } = $.ui.resolve(e)
-    const { send, clear } = actions($, { url, label, sender })
+    const { send, clear } = actions($, { url, label, sender, token, channel })
 
     return (
       <Box flexDirection="column">
@@ -347,7 +392,7 @@ export const register: Register = (on, options) => {
           {text !== '' && <Button key="send" onPress={send}>Send</Button>}
           <Button key="clear" onPress={clear}>{text === '' ? 'Dismiss' : 'Clear'}</Button>
           {st.text !== '' && (
-            <Text color={st.kind === 'error' ? 'red' : st.kind === 'sent' ? 'green' : undefined}>{st.text}</Text>
+            <Text color={st.kind === 'error' ? 'red' : st.kind === 'warn' ? 'yellow' : st.kind === 'sent' ? 'green' : undefined}>{st.text}</Text>
           )}
         </Box>
       </Box>

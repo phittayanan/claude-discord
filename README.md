@@ -27,6 +27,7 @@ The webhook URL is a secret: anyone who has it can post to that channel. Paste i
 - Ask Claude: "draft a Discord message to the team about …". Claude calls the `draft_discord` tool, which puts the text in the band above the prompt (and in the `/discord` pane). The band shows only while there is a draft or a send result.
 - Edit the text if you want, then press **Send** in the band or the pane, or **Clear** to drop it. `[-]` beside the band folds it away.
 - The pane shows green "Sent to #channel at HH:MM" when Discord accepted it, or red with the reason (the draft is kept).
+- With a bot token set, Send first checks the channel. If someone wrote there after Claude made the draft, Send does not post: it shows yellow "N new in #channel since this draft" with the newest one or two, so you can read them. Press **Send** again to post anyway. Posts from this mod's own webhook do not count. The `draft_discord` result also tells Claude the newest message in the channel, so it can read and redraft.
 - Mentions such as `@everyone`, roles and users never ping: the mod turns them off on every post.
 - Discord's limit is 2000 characters per message; the pane shows the count.
 
